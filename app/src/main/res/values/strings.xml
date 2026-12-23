@@ -45,7 +45,7 @@
     <string name="settings_voice_section">Idioma y voces instaladas</string>
     <string name="settings_offline_badge">Local · 0 ms red</string>
     <string name="info_title">Motor de Voz Instantáneo</string>
-    <string name="info_body">Esta aplicación utiliza el motor de síntesis neuronal nativo del dispositivo (Android Text-to-Speech) precalentado en memoria y segmentación inteligente por frases.\n\n• Latencia mínima: comienza a hablar en milisegundos sin esperar subidas a servidores.\n• 100% gratuito y sin límites de uso.\n• Compatible con textos largos de chats de IA: limpia símbolos Markdown como asteriscos o almohadillas sin alterar tu texto.\n• Comparte cualquier texto desde otra app directamente hacia Text to Speech.</string>
+    <string name="info_body">Esta aplicación utiliza el motor de síntesis neuronal nativo del dispositivo (Android Text-to-Speech) precalentado en memoria, combinado con un procesador DSP de tiempo real (Sonic) para velocidad exacta de 0.5x a 5.0x sin distorsionar el tono.\n\n• Velocidad real y lineal: 2x, 3x y 5x se reproducen exactamente a esa velocidad sin los límites del motor del sistema.\n• Cambios en vivo: ajusta la velocidad mientras escuchas sin reiniciar el audio.\n• Latencia mínima y 100% gratuito sin servidores externos.\n• Compatible con textos largos de chats de IA: limpia símbolos Markdown sin alterar tu texto.</string>
     <string name="info_close">Entendido</string>
     <string name="error_empty_text">Pega o escribe algún texto primero</string>
     <string name="error_clipboard_empty">El portapapeles está vacío</string>

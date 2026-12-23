@@ -17,7 +17,7 @@ import kotlinx.coroutines.launch
 class SettingsViewModel(
   observeSettingsUseCase: ObserveSettingsUseCase,
   private val updateSettingsUseCase: UpdateSettingsUseCase,
-  ttsPort: TextToSpeechPort,
+  private val ttsPort: TextToSpeechPort,
 ) : ViewModel() {
 
   val uiState: StateFlow<SettingsUiState> =
@@ -35,7 +35,48 @@ class SettingsViewModel(
   }
 
   fun onVoiceGenderSelected(voiceGender: VoiceGenderPreference) {
-    viewModelScope.launch { updateSettingsUseCase.setVoiceGender(voiceGender) }
+    viewModelScope.launch {
+      updateSettingsUseCase.setVoiceGender(voiceGender)
+      previewVoice(voiceGender = voiceGender, languageTag = uiState.value.settings.languageTag, voiceName = null)
+    }
+  }
+
+  fun onPreviewCurrentVoice() {
+    val s = uiState.value.settings
+    previewVoice(voiceGender = s.voiceGender, languageTag = s.languageTag, voiceName = s.voiceName)
+  }
+
+  private fun previewVoice(
+    voiceGender: VoiceGenderPreference,
+    languageTag: String,
+    voiceName: String?,
+  ) {
+    val s = uiState.value.settings
+    val sampleText =
+      when {
+        languageTag.startsWith("en", ignoreCase = true) ->
+          if (voiceGender == VoiceGenderPreference.FEMALE) "Hello, this is the female voice."
+          else "Hello, this is the male voice."
+        languageTag.startsWith("pt", ignoreCase = true) ->
+          if (voiceGender == VoiceGenderPreference.FEMALE) "Olá, esta é a voz feminina."
+          else "Olá, esta é a voz masculina."
+        else ->
+          when (voiceGender) {
+            VoiceGenderPreference.MALE -> "Hola, así suena la voz masculina."
+            VoiceGenderPreference.FEMALE -> "Hola, así suena la voz femenina."
+            VoiceGenderPreference.CUSTOM -> "Hola, así suena la voz seleccionada."
+          }
+      }
+    ttsPort.speak(
+      text = sampleText,
+      startOffset = 0,
+      rate = s.speechRate.coerceIn(0.8f, 1.5f),
+      pitch = s.pitch,
+      languageTag = languageTag,
+      voiceName = voiceName,
+      voiceGender = voiceGender,
+      cleanMarkdown = false,
+    )
   }
 
   fun onAutoPlayOnPasteChanged(enabled: Boolean) {
@@ -57,6 +98,7 @@ class SettingsViewModel(
   ) {
     viewModelScope.launch {
       updateSettingsUseCase.setLanguageAndVoice(languageTag, voiceName, voiceGender)
+      previewVoice(voiceGender = voiceGender, languageTag = languageTag, voiceName = voiceName)
     }
   }
 

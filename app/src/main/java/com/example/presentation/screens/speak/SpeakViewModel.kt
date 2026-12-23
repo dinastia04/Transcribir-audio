@@ -184,6 +184,16 @@ class SpeakViewModel(
   fun onSliderSpeedChanging(rawValue: Float) {
     val snapped = ((rawValue * 20f).roundToInt() / 20f).coerceIn(0.5f, 5.0f)
     sliderPreviewFlow.value = snapped
+    // Zero-cost volatile speed update directly inside SonicTimeStretcher — no TTS restart!
+    val currentSettings = uiState.value.settings
+    ttsPort.updateRateLive(
+      rate = snapped,
+      pitch = currentSettings.pitch,
+      languageTag = currentSettings.languageTag,
+      voiceName = currentSettings.voiceName,
+      voiceGender = currentSettings.voiceGender,
+      cleanMarkdown = currentSettings.cleanMarkdownForSpeech,
+    )
     speedPersistJob?.cancel()
     speedPersistJob =
       viewModelScope.launch {

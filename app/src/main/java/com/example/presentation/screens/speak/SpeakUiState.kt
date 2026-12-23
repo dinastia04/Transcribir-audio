@@ -28,10 +28,28 @@ data class SpeakUiState(
   val estimatedTotalSeconds: Int
     get() {
       if (text.isBlank()) return 0
-      val charsPerSecond = (14.5f * effectiveSpeed).coerceAtLeast(6f)
+      val speed = effectiveSpeed.coerceAtLeast(0.5f).toDouble()
+      if (playback.totalChars == text.length && playback.totalAudioSecAt1x > 0.0) {
+        return (playback.totalAudioSecAt1x / speed).roundToInt().coerceAtLeast(1)
+      }
+      val baseCpsAt1x = (playback.measuredCharsPerSecondAt1x ?: 13.5f).toDouble()
+      val charsPerSecond = (baseCpsAt1x * speed).coerceAtLeast(3.0)
       return (text.length / charsPerSecond).roundToInt().coerceAtLeast(1)
     }
 
   val estimatedElapsedSeconds: Int
-    get() = (estimatedTotalSeconds * effectiveProgressFraction).roundToInt()
+    get() {
+      if (text.isBlank()) return 0
+      val total = estimatedTotalSeconds
+      if (total <= 0) return 0
+      timelineScrubPreview?.let { preview ->
+        return (total * preview.coerceIn(0f, 1f)).roundToInt().coerceIn(0, total)
+      }
+      val speed = effectiveSpeed.coerceAtLeast(0.5f).toDouble()
+      if (playback.totalChars == text.length && playback.totalAudioSecAt1x > 0.0) {
+        // Small epsilon (0.08s) prevents off-by-one flicker right after +/-10s seeks (e.g., 19.99s -> 0:20)
+        return (playback.elapsedAudioSecAt1x / speed + 0.08).toInt().coerceIn(0, total)
+      }
+      return (total * effectiveProgressFraction).roundToInt().coerceIn(0, total)
+    }
 }

@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Man
 import androidx.compose.material.icons.outlined.Woman
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -53,6 +54,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.tts.VoiceSelector
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.VoiceGender
 import com.example.domain.model.VoiceGenderPreference
@@ -92,6 +94,7 @@ fun SettingsScreen(
   onCleanMarkdownChanged: (Boolean) -> Unit,
   onPitchChanged: (Float) -> Unit,
   onLanguageAndVoiceSelected: (String, String?, VoiceGenderPreference) -> Unit,
+  onPreviewCurrentVoice: () -> Unit,
   contentPadding: PaddingValues,
   modifier: Modifier = Modifier,
 ) {
@@ -125,7 +128,107 @@ fun SettingsScreen(
 
       Spacer(modifier = Modifier.height(18.dp))
 
-      // Section 1: 4 Theme Palettes (Dark Mint [default], Light Blue, Slate Gray, Pastel Red)
+      // Section 1: Voice Gender Selection (Male default / Female) — strictly inside Settings
+      SectionLabel(stringResource(R.string.settings_voice_gender_section))
+      Spacer(modifier = Modifier.height(8.dp))
+      val activeSelection =
+        remember(
+          uiState.availableVoices,
+          settings.languageTag,
+          settings.voiceName,
+          settings.voiceGender,
+        ) {
+          VoiceSelector.selectBestVoice(
+            voices = uiState.availableVoices,
+            languageTag = settings.languageTag,
+            voiceName = settings.voiceName,
+            voiceGender = settings.voiceGender,
+          )
+        }
+      SettingsCard {
+        Column(
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+          modifier = Modifier.fillMaxWidth().padding(12.dp),
+        ) {
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            VoiceGenderPill(
+              label = stringResource(R.string.voice_male),
+              icon = Icons.Outlined.Man,
+              selected = settings.voiceGender == VoiceGenderPreference.MALE,
+              testTag = "voice_gender_male_option",
+              onClick = { onVoiceGenderSelected(VoiceGenderPreference.MALE) },
+              modifier = Modifier.weight(1f),
+            )
+            VoiceGenderPill(
+              label = stringResource(R.string.voice_female),
+              icon = Icons.Outlined.Woman,
+              selected = settings.voiceGender == VoiceGenderPreference.FEMALE,
+              testTag = "voice_gender_female_option",
+              onClick = { onVoiceGenderSelected(VoiceGenderPreference.FEMALE) },
+              modifier = Modifier.weight(1f),
+            )
+          }
+
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+          ) {
+            val genderLabel =
+              if (settings.voiceGender == VoiceGenderPreference.MALE) "Voz masculina"
+              else "Voz femenina"
+            val statusText =
+              when {
+                settings.voiceGender == VoiceGenderPreference.CUSTOM && activeSelection.voice != null ->
+                  "Activa: ${activeSelection.voice.displayLanguage}"
+                activeSelection.voice != null && activeSelection.matchedRequestedGenderNatively ->
+                  "Activa: $genderLabel · ${activeSelection.voice.displayLanguage}"
+                else ->
+                  "Activa: $genderLabel (adaptada por tono)"
+              }
+            Text(
+              text = statusText,
+              style = MaterialTheme.typography.bodySmall,
+              color = colors.textSecondary,
+              modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            Surface(
+              onClick = onPreviewCurrentVoice,
+              shape = RoundedCornerShape(12.dp),
+              color = colors.accentContainer,
+              modifier =
+                Modifier
+                  .minimumInteractiveComponentSize()
+                  .testTag("preview_voice_button"),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
+                  contentDescription = "Probar voz",
+                  tint = colors.accent,
+                  modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = "Probar",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = colors.accent,
+                )
+              }
+            }
+          }
+        }
+      }
+
+      Spacer(modifier = Modifier.height(18.dp))
+
+      // Section 2: 4 Theme Palettes (Dark Mint [default], Light Blue, Slate Gray, Pastel Red)
       SectionLabel(stringResource(R.string.settings_theme_section))
       Spacer(modifier = Modifier.height(8.dp))
       SettingsCard {
@@ -179,35 +282,6 @@ fun SettingsScreen(
               modifier = Modifier.weight(1f),
             )
           }
-        }
-      }
-
-      Spacer(modifier = Modifier.height(18.dp))
-
-      // Section 2: Voice Gender Selection (Male default / Female)
-      SectionLabel(stringResource(R.string.settings_voice_gender_section))
-      Spacer(modifier = Modifier.height(8.dp))
-      SettingsCard {
-        Row(
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-          modifier = Modifier.fillMaxWidth().padding(12.dp),
-        ) {
-          VoiceGenderPill(
-            label = stringResource(R.string.voice_male),
-            icon = Icons.Outlined.Man,
-            selected = settings.voiceGender == VoiceGenderPreference.MALE,
-            testTag = "voice_gender_male_option",
-            onClick = { onVoiceGenderSelected(VoiceGenderPreference.MALE) },
-            modifier = Modifier.weight(1f),
-          )
-          VoiceGenderPill(
-            label = stringResource(R.string.voice_female),
-            icon = Icons.Outlined.Woman,
-            selected = settings.voiceGender == VoiceGenderPreference.FEMALE,
-            testTag = "voice_gender_female_option",
-            onClick = { onVoiceGenderSelected(VoiceGenderPreference.FEMALE) },
-            modifier = Modifier.weight(1f),
-          )
         }
       }
 
@@ -326,7 +400,7 @@ fun SettingsScreen(
               val langPrefix = settings.languageTag.substringBefore('-').lowercase()
               uiState.availableVoices
                 .filter { it.localeTag.lowercase().startsWith(langPrefix) }
-                .take(10)
+                .take(20)
             }
 
           if (matchingVoices.isNotEmpty()) {

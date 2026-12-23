@@ -2,6 +2,7 @@ package com.example.data.tts
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -14,13 +15,28 @@ import com.example.domain.model.VoiceInfo
 import com.example.domain.port.TextToSpeechPort
 import com.example.domain.usecase.SpeechChunk
 import com.example.domain.usecase.TextChunker
+import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+/**
+ * Low-latency Text-to-Speech engine adapter with mathematically exact playback speed
+ * from 0.5x to 5.0x.
+ *
+ * Vendor Android TTS engines compress and clamp `TextToSpeech.setSpeechRate()` (often
+ * plateauing around ~2.0x–2.5x). To guarantee faithful linear speeds (true 2x, 3x, 5x),
+ * this adapter always synthesizes clean 1.0x audio via `synthesizeToFile` and pipes the
+ * PCM stream through [SonicTimeStretcher] into an [AudioTrack] via [PcmStreamPlayer].
+ *
+ * Audio starts immediately when `UtteranceProgressListener.onAudioAvailable` streams the
+ * first PCM slices, and seamlessly falls back to parsing the synthesized WAV file in
+ * `onDone` on TTS engines that do not invoke `onAudioAvailable`.
+ */
 class AndroidTextToSpeechAdapter(
   private val context: Context,
 ) : TextToSpeechPort {
@@ -38,6 +54,9 @@ class AndroidTextToSpeechAdapter(
 
   private val stateLock = Any()
   private val sessionCounter = AtomicLong(0L)
+  private val pcmCacheDir: File by lazy {
+    File(context.cacheDir, "tts_pcm").apply { mkdirs() }
+  }
 
   private var tts: TextToSpeech? = null
   private var isInitialized = false
@@ -45,12 +64,24 @@ class AndroidTextToSpeechAdapter(
 
   private var activeText: String = ""
   private var activeChunks: List<SpeechChunk> = emptyList()
-  private var pausedCharIndex: Int = 0
+  private var activeChunkBuffers: List<ChunkPcmBuffer> = emptyList()
+  private var sessionBaseStartOffset: Int = 0
   private var activeLanguageTag: String? = null
   private var activeVoiceName: String? = null
   private var activeVoiceGender: VoiceGenderPreference? = null
+  private var activePitch: Float = 1.0f
+  private var activeSpeed: Float = 2.5f
   private var matchedSelectedGenderNative: Boolean = false
+  private var pausedCharIndex: Int = 0
+  private var currentAudioChunkIdx: Int = 0
+  private var currentAudioFrameOffset: Int = 0
+  private var currentUnplayedOutputSec: Double = 0.0
+  private var currentSeekGeneration: Long = 0L
+  private var cachedVoiceCpsAt1x: Float? = null
   private var pendingRequest: SpeakRequest? = null
+
+  private val chunkFiles = ConcurrentHashMap<String, File>()
+  private val chunkAudioFormats = ConcurrentHashMap<String, Int>()
 
   private val _playbackState = MutableStateFlow(PlaybackState())
   override val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
@@ -58,7 +89,90 @@ class AndroidTextToSpeechAdapter(
   private val _availableVoices = MutableStateFlow<List<VoiceInfo>>(emptyList())
   override val availableVoices: StateFlow<List<VoiceInfo>> = _availableVoices.asStateFlow()
 
+  private val pcmPlayer =
+    PcmStreamPlayer(
+      object : PcmPlaybackCallbacks {
+        override fun onPlaybackStarted(chunkIndex: Int, charOffset: Int, seekGeneration: Long) {
+          synchronized(stateLock) {
+            if (seekGeneration != currentSeekGeneration) return
+            val snapshot = buildTimelineSnapshotLocked(chunkIndex, 0, 0.0, activeSpeed)
+            _playbackState.update {
+              it.copy(
+                status = PlaybackStatus.PLAYING,
+                currentCharIndex = snapshot.currentCharOffset.coerceIn(0, activeText.length),
+                totalChars = activeText.length,
+                elapsedAudioSecAt1x = snapshot.elapsedAudioSecAt1x,
+                totalAudioSecAt1x = snapshot.totalAudioSecAt1x,
+                isTotalDurationExact = snapshot.isTotalExact,
+                errorMessage = null,
+              )
+            }
+          }
+        }
+
+        override fun onProgress(
+          chunkIndex: Int,
+          inputFrame: Int,
+          unplayedOutputSec: Double,
+          speed: Float,
+          seekGeneration: Long,
+        ) {
+          synchronized(stateLock) {
+            if (seekGeneration != currentSeekGeneration) return
+            if (_playbackState.value.status != PlaybackStatus.PLAYING) return
+            activeSpeed = speed
+            currentAudioChunkIdx = chunkIndex
+            currentAudioFrameOffset = inputFrame
+            currentUnplayedOutputSec = unplayedOutputSec
+            val snapshot =
+              buildTimelineSnapshotLocked(chunkIndex, inputFrame, unplayedOutputSec, speed)
+            pausedCharIndex = snapshot.currentCharOffset
+            _playbackState.update {
+              it.copy(
+                currentCharIndex = snapshot.currentCharOffset,
+                totalChars = activeText.length,
+                elapsedAudioSecAt1x = snapshot.elapsedAudioSecAt1x,
+                totalAudioSecAt1x = snapshot.totalAudioSecAt1x,
+                isTotalDurationExact = snapshot.isTotalExact,
+              )
+            }
+          }
+        }
+
+        override fun onCompleted(sessionId: Long) {
+          synchronized(stateLock) {
+            if (sessionId != sessionCounter.get()) return
+            pausedCharIndex = 0
+            currentAudioChunkIdx = 0
+            currentAudioFrameOffset = 0
+            currentUnplayedOutputSec = 0.0
+            _playbackState.update {
+              it.copy(
+                status = PlaybackStatus.IDLE,
+                currentCharIndex = 0,
+                elapsedAudioSecAt1x = 0.0,
+                activeWordRange = null,
+              )
+            }
+          }
+        }
+
+        override fun onError(message: String) {
+          synchronized(stateLock) {
+            _playbackState.update {
+              it.copy(
+                status = PlaybackStatus.ERROR,
+                activeWordRange = null,
+                errorMessage = message,
+              )
+            }
+          }
+        }
+      }
+    )
+
   override fun warmUp() {
+    clearStaleCacheFiles()
     synchronized(stateLock) {
       if (tts != null || isInitializing) return
       isInitializing = true
@@ -153,13 +267,22 @@ class AndroidTextToSpeechAdapter(
       if (currentStatus != PlaybackStatus.PLAYING && currentStatus != PlaybackStatus.PREPARING) {
         return
       }
-      sessionCounter.incrementAndGet()
-      pausedCharIndex = _playbackState.value.currentCharIndex
-      pendingRequest = null
-      tts?.stop()
+      val snapshot =
+        buildTimelineSnapshotLocked(
+          currentAudioChunkIdx,
+          currentAudioFrameOffset,
+          currentUnplayedOutputSec,
+          activeSpeed,
+        )
+      pausedCharIndex = snapshot.currentCharOffset
+      pcmPlayer.pause()
       _playbackState.update {
         it.copy(
           status = PlaybackStatus.PAUSED,
+          currentCharIndex = snapshot.currentCharOffset,
+          elapsedAudioSecAt1x = snapshot.elapsedAudioSecAt1x,
+          totalAudioSecAt1x = snapshot.totalAudioSecAt1x,
+          isTotalDurationExact = snapshot.isTotalExact,
           activeWordRange = null,
         )
       }
@@ -174,17 +297,40 @@ class AndroidTextToSpeechAdapter(
     voiceGender: VoiceGenderPreference,
     cleanMarkdown: Boolean,
   ) {
-    val textToResume: String
-    val offset: Int
+    val canInstantResume: Boolean
+    val fallbackText: String
+    val fallbackOffset: Int
+    val clampedRate = rate.coerceIn(0.5f, 5.0f)
+
     synchronized(stateLock) {
       if (activeText.isBlank()) return
-      textToResume = activeText
-      offset = pausedCharIndex.coerceIn(0, activeText.length)
+      val voiceChanged =
+        activeLanguageTag != languageTag ||
+          activeVoiceName != voiceName ||
+          activeVoiceGender != voiceGender ||
+          kotlin.math.abs(activePitch - pitch) > 0.01f
+      canInstantResume = !voiceChanged && activeChunkBuffers.isNotEmpty()
+      fallbackText = activeText
+      fallbackOffset = pausedCharIndex.coerceIn(0, activeText.length)
+
+      if (canInstantResume) {
+        activeSpeed = clampedRate
+        pcmPlayer.setSpeedLive(clampedRate)
+        pcmPlayer.resume()
+        _playbackState.update {
+          it.copy(
+            status = PlaybackStatus.PLAYING,
+            errorMessage = null,
+          )
+        }
+        return
+      }
     }
+
     speak(
-      text = textToResume,
-      startOffset = offset,
-      rate = rate,
+      text = fallbackText,
+      startOffset = fallbackOffset,
+      rate = clampedRate,
       pitch = pitch,
       languageTag = languageTag,
       voiceName = voiceName,
@@ -203,42 +349,86 @@ class AndroidTextToSpeechAdapter(
     cleanMarkdown: Boolean,
   ) {
     val text: String
-    val targetOffset: Int
-    val wasPlaying: Boolean
+    val resynthOffset: Int
     val clampedRate = rate.coerceIn(0.5f, 5.0f)
 
     synchronized(stateLock) {
       if (activeText.isBlank()) return
       text = activeText
       val currentState = _playbackState.value
-      wasPlaying =
+      val wasPlaying =
         currentState.status == PlaybackStatus.PLAYING ||
           currentState.status == PlaybackStatus.PREPARING
-      val basePos =
-        if (currentState.status == PlaybackStatus.PAUSED) pausedCharIndex
-        else currentState.currentCharIndex
+      val cps = currentCpsAt1xLocked()
 
-      val charsPerSecond = (14.5f * clampedRate).coerceAtLeast(6f)
-      val deltaChars = (secondsDelta * charsPerSecond).toInt()
-      val rawTarget = (basePos + deltaChars).coerceIn(0, (text.length - 1).coerceAtLeast(0))
-      targetOffset = TextChunker.snapToWordStart(text, rawTarget)
-
-      if (!wasPlaying) {
-        pausedCharIndex = targetOffset
-        _playbackState.update {
-          it.copy(
-            currentCharIndex = targetOffset,
-            totalChars = text.length,
-            activeWordRange = null,
+      // Use exact PCM frame math whenever session buffers are available
+      if (activeChunkBuffers.isNotEmpty() && currentState.totalChars == text.length) {
+        val entries = buildTimelineEntriesLocked()
+        val target =
+          AudioTimelineCalculator.computeSeekBySeconds(
+            chunks = entries,
+            baseStartCharOffset = sessionBaseStartOffset,
+            totalTextLength = text.length,
+            currentChunkIndex = currentAudioChunkIdx,
+            currentFrameInChunk = currentAudioFrameOffset,
+            unplayedOutputSec = currentUnplayedOutputSec,
+            secondsDelta = secondsDelta,
+            speed = clampedRate,
+            charsPerSecondAt1x = cps,
           )
+        if (target != null) {
+          when (target) {
+            is SeekTarget.InMemory -> {
+              applyInMemorySeekLocked(target, clampedRate, text.length)
+              return
+            }
+            is SeekTarget.Resynthesize -> {
+              val snapped = TextChunker.snapToWordStart(text, target.charOffset)
+              if (!wasPlaying) {
+                pausedCharIndex = snapped
+                _playbackState.update {
+                  it.copy(
+                    currentCharIndex = snapped,
+                    totalChars = text.length,
+                    elapsedAudioSecAt1x = target.targetAudioSecAt1x,
+                    activeWordRange = null,
+                  )
+                }
+                return
+              }
+              resynthOffset = snapped
+            }
+          }
+        } else {
+          return
         }
-        return
+      } else {
+        // Fallback when no active buffers exist yet (e.g., before first Play)
+        val deltaChars = (secondsDelta * cps * clampedRate).toInt()
+        val rawTarget = (currentState.currentCharIndex + deltaChars).coerceIn(0, (text.length - 1).coerceAtLeast(0))
+        resynthOffset = TextChunker.snapToWordStart(text, rawTarget)
+        if (!wasPlaying) {
+          val estTotal = text.length.toDouble() / cps.toDouble()
+          val estElapsed = (resynthOffset.toDouble() / cps.toDouble()).coerceIn(0.0, estTotal)
+          pausedCharIndex = resynthOffset
+          _playbackState.update {
+            it.copy(
+              currentCharIndex = resynthOffset,
+              totalChars = text.length,
+              elapsedAudioSecAt1x = estElapsed,
+              totalAudioSecAt1x = estTotal,
+              isTotalDurationExact = false,
+              activeWordRange = null,
+            )
+          }
+          return
+        }
       }
     }
 
     speak(
       text = text,
-      startOffset = targetOffset,
+      startOffset = resynthOffset,
       rate = clampedRate,
       pitch = pitch,
       languageTag = languageTag,
@@ -260,32 +450,80 @@ class AndroidTextToSpeechAdapter(
   ) {
     if (text.isBlank()) return
     val clampedFraction = fraction.coerceIn(0f, 1f)
-    val rawOffset = (text.length * clampedFraction).toInt().coerceIn(0, (text.length - 1).coerceAtLeast(0))
-    val targetOffset = TextChunker.snapToWordStart(text, rawOffset)
-    val shouldAutoResume: Boolean
+    val clampedRate = rate.coerceIn(0.5f, 5.0f)
+    val resynthOffset: Int
 
     synchronized(stateLock) {
       activeText = text
-      val currentStatus = _playbackState.value.status
-      shouldAutoResume =
-        currentStatus == PlaybackStatus.PLAYING || currentStatus == PlaybackStatus.PREPARING
-      if (!shouldAutoResume) {
-        pausedCharIndex = targetOffset
-        _playbackState.update {
-          it.copy(
-            currentCharIndex = targetOffset,
-            totalChars = text.length,
-            activeWordRange = null,
+      val currentState = _playbackState.value
+      val shouldAutoResume =
+        currentState.status == PlaybackStatus.PLAYING ||
+          currentState.status == PlaybackStatus.PREPARING
+      val cps = currentCpsAt1xLocked()
+
+      if (activeChunkBuffers.isNotEmpty() && currentState.totalChars == text.length) {
+        val entries = buildTimelineEntriesLocked()
+        val target =
+          AudioTimelineCalculator.computeSeekByFraction(
+            chunks = entries,
+            baseStartCharOffset = sessionBaseStartOffset,
+            totalTextLength = text.length,
+            fraction = clampedFraction,
+            charsPerSecondAt1x = cps,
           )
+        if (target != null) {
+          when (target) {
+            is SeekTarget.InMemory -> {
+              applyInMemorySeekLocked(target, clampedRate, text.length)
+              return
+            }
+            is SeekTarget.Resynthesize -> {
+              val snapped = TextChunker.snapToWordStart(text, target.charOffset)
+              if (!shouldAutoResume) {
+                pausedCharIndex = snapped
+                _playbackState.update {
+                  it.copy(
+                    currentCharIndex = snapped,
+                    totalChars = text.length,
+                    elapsedAudioSecAt1x = target.targetAudioSecAt1x,
+                    activeWordRange = null,
+                  )
+                }
+                return
+              }
+              resynthOffset = snapped
+            }
+          }
+        } else {
+          return
         }
-        return
+      } else {
+        val rawOffset =
+          (text.length * clampedFraction).toInt().coerceIn(0, (text.length - 1).coerceAtLeast(0))
+        resynthOffset = TextChunker.snapToWordStart(text, rawOffset)
+        if (!shouldAutoResume) {
+          val estTotal = text.length.toDouble() / cps.toDouble()
+          val estElapsed = estTotal * clampedFraction.toDouble()
+          pausedCharIndex = resynthOffset
+          _playbackState.update {
+            it.copy(
+              currentCharIndex = resynthOffset,
+              totalChars = text.length,
+              elapsedAudioSecAt1x = estElapsed,
+              totalAudioSecAt1x = estTotal,
+              isTotalDurationExact = false,
+              activeWordRange = null,
+            )
+          }
+          return
+        }
       }
     }
 
     speak(
       text = text,
-      startOffset = targetOffset,
-      rate = rate,
+      startOffset = resynthOffset,
+      rate = clampedRate,
       pitch = pitch,
       languageTag = languageTag,
       voiceName = voiceName,
@@ -293,6 +531,70 @@ class AndroidTextToSpeechAdapter(
       cleanMarkdown = cleanMarkdown,
     )
   }
+
+  private fun applyInMemorySeekLocked(
+    target: SeekTarget.InMemory,
+    speed: Float,
+    totalTextLength: Int,
+  ) {
+    val nextGen = ++currentSeekGeneration
+    activeSpeed = speed
+    currentAudioChunkIdx = target.chunkIndex
+    currentAudioFrameOffset = target.frameOffset
+    currentUnplayedOutputSec = 0.0
+    pausedCharIndex = target.charOffset
+
+    val (totalSec, isExact) =
+      AudioTimelineCalculator.computeTotalDurationSec(
+        chunks = buildTimelineEntriesLocked(),
+        baseStartCharOffset = sessionBaseStartOffset,
+        charsPerSecondAt1x = currentCpsAt1xLocked(),
+      )
+
+    pcmPlayer.seekTo(target.chunkIndex, target.frameOffset, nextGen)
+    _playbackState.update {
+      it.copy(
+        currentCharIndex = target.charOffset,
+        totalChars = totalTextLength,
+        elapsedAudioSecAt1x = target.exactAudioSecAt1x,
+        totalAudioSecAt1x = totalSec,
+        isTotalDurationExact = isExact,
+        activeWordRange = null,
+      )
+    }
+  }
+
+  private fun buildTimelineEntriesLocked(): List<ChunkTimelineEntry> =
+    activeChunkBuffers.map { buf ->
+      ChunkTimelineEntry(
+        chunkIndex = buf.chunkIndex,
+        startCharOffset = buf.startCharOffset,
+        endCharOffset = buf.endCharOffset,
+        totalFrames = buf.totalFrames(),
+        sampleRateHz = buf.sampleRateHz,
+        isSynthesisComplete = buf.isSynthesisComplete,
+      )
+    }
+
+  private fun currentCpsAt1xLocked(): Float =
+    cachedVoiceCpsAt1x ?: AudioTimelineCalculator.DEFAULT_CHARS_PER_SECOND_AT_1X
+
+  private fun buildTimelineSnapshotLocked(
+    chunkIndex: Int,
+    frameOffset: Int,
+    unplayedOutputSec: Double,
+    speed: Float,
+  ): TimelineSnapshot =
+    AudioTimelineCalculator.computeSnapshot(
+      chunks = buildTimelineEntriesLocked(),
+      baseStartCharOffset = sessionBaseStartOffset,
+      totalTextLength = activeText.length,
+      currentChunkIndex = chunkIndex,
+      currentFrameInChunk = frameOffset,
+      unplayedOutputSec = unplayedOutputSec,
+      speed = speed,
+      charsPerSecondAt1x = currentCpsAt1xLocked(),
+    )
 
   override fun updateRateLive(
     rate: Float,
@@ -302,38 +604,34 @@ class AndroidTextToSpeechAdapter(
     voiceGender: VoiceGenderPreference,
     cleanMarkdown: Boolean,
   ) {
-    val text: String
-    val resumeFrom: Int
-    synchronized(stateLock) {
-      val status = _playbackState.value.status
-      if (status != PlaybackStatus.PLAYING && status != PlaybackStatus.PREPARING) return
-      if (activeText.isBlank()) return
-      text = activeText
-      resumeFrom = _playbackState.value.currentCharIndex.coerceIn(0, text.length)
-    }
-    speak(
-      text = text,
-      startOffset = resumeFrom,
-      rate = rate,
-      pitch = pitch,
-      languageTag = languageTag,
-      voiceName = voiceName,
-      voiceGender = voiceGender,
-      cleanMarkdown = cleanMarkdown,
-    )
+    val clamped = rate.coerceIn(0.5f, 5.0f)
+    activeSpeed = clamped
+    // Instantaneous, zero-restart speed update applied directly inside SonicTimeStretcher
+    pcmPlayer.setSpeedLive(clamped)
   }
 
   override fun stop() {
     synchronized(stateLock) {
       sessionCounter.incrementAndGet()
+      currentSeekGeneration++
       pendingRequest = null
       pausedCharIndex = 0
+      sessionBaseStartOffset = 0
+      currentAudioChunkIdx = 0
+      currentAudioFrameOffset = 0
+      currentUnplayedOutputSec = 0.0
       activeChunks = emptyList()
+      activeChunkBuffers = emptyList()
+      pcmPlayer.stop()
       tts?.stop()
+      clearStaleCacheFiles()
       _playbackState.update {
         it.copy(
           status = PlaybackStatus.IDLE,
           currentCharIndex = 0,
+          elapsedAudioSecAt1x = 0.0,
+          totalAudioSecAt1x = 0.0,
+          isTotalDurationExact = false,
           activeWordRange = null,
           errorMessage = null,
         )
@@ -345,11 +643,14 @@ class AndroidTextToSpeechAdapter(
     synchronized(stateLock) {
       sessionCounter.incrementAndGet()
       pendingRequest = null
+      activeChunkBuffers = emptyList()
+      pcmPlayer.stop()
       tts?.stop()
       tts?.shutdown()
       tts = null
       isInitialized = false
       isInitializing = false
+      clearStaleCacheFiles()
     }
   }
 
@@ -357,6 +658,7 @@ class AndroidTextToSpeechAdapter(
     val engine: TextToSpeech
     val sessionId: Long
     val chunks: List<SpeechChunk>
+    val buffers: List<ChunkPcmBuffer>
 
     synchronized(stateLock) {
       engine = tts ?: return
@@ -364,12 +666,18 @@ class AndroidTextToSpeechAdapter(
         pendingRequest = request
         return
       }
+      pcmPlayer.stop()
+      engine.stop()
+      clearStaleCacheFiles()
+
       sessionId = sessionCounter.incrementAndGet()
       chunks =
         TextChunker.chunkText(
           rawText = request.text,
           startOffset = request.startOffset,
           cleanMarkdown = request.cleanMarkdown,
+          firstChunkMaxLength = 120,
+          subsequentChunkMaxLength = 320,
         )
       if (chunks.isEmpty()) {
         _playbackState.update {
@@ -383,8 +691,25 @@ class AndroidTextToSpeechAdapter(
         return
       }
 
+      buffers =
+        chunks.mapIndexed { idx, chunk ->
+          ChunkPcmBuffer(
+            chunkIndex = idx,
+            startCharOffset = chunk.startOffset,
+            endCharOffset = chunk.endOffset,
+          )
+        }
+
       activeText = request.text
       activeChunks = chunks
+      activeChunkBuffers = buffers
+      sessionBaseStartOffset = request.startOffset
+      currentAudioChunkIdx = 0
+      currentAudioFrameOffset = 0
+      currentUnplayedOutputSec = 0.0
+      currentSeekGeneration = 0L
+      activePitch = request.pitch
+      activeSpeed = request.rate
       pausedCharIndex = request.startOffset
 
       applyLanguageAndVoiceIfNeeded(
@@ -397,31 +722,61 @@ class AndroidTextToSpeechAdapter(
         when (request.voiceGender) {
           VoiceGenderPreference.MALE ->
             if (matchedSelectedGenderNative) request.pitch
-            else (request.pitch * 0.78f).coerceIn(0.55f, 1.5f)
+            else (request.pitch * 0.72f).coerceIn(0.5f, 1.5f)
           VoiceGenderPreference.FEMALE ->
             if (matchedSelectedGenderNative) request.pitch
-            else (request.pitch * 1.14f).coerceIn(0.6f, 1.6f)
+            else (request.pitch * 1.18f).coerceIn(0.6f, 1.6f)
           VoiceGenderPreference.CUSTOM -> request.pitch
         }
-      engine.setSpeechRate(request.rate)
+
+      // CRITICAL: Always synthesize at clean 1.0x speed so SonicTimeStretcher delivers exact
+      // linear speeds from 0.5x up to 5.0x without vendor engine clamping or distortion.
+      engine.setSpeechRate(1.0f)
       engine.setPitch(calibratedPitch)
+
+      val initialSnapshot =
+        buildTimelineSnapshotLocked(
+          chunkIndex = 0,
+          frameOffset = 0,
+          unplayedOutputSec = 0.0,
+          speed = request.rate,
+        )
 
       _playbackState.update {
         it.copy(
           status = PlaybackStatus.PREPARING,
           currentCharIndex = request.startOffset,
           totalChars = request.text.length,
+          elapsedAudioSecAt1x = initialSnapshot.elapsedAudioSecAt1x,
+          totalAudioSecAt1x = initialSnapshot.totalAudioSecAt1x,
+          isTotalDurationExact = initialSnapshot.isTotalExact,
           activeWordRange = null,
           errorMessage = null,
         )
       }
     }
 
+    pcmPlayer.startSession(
+      sessionId = sessionId,
+      chunks = buffers,
+      initialSpeed = request.rate,
+    )
+
     val params = Bundle()
     chunks.forEachIndexed { index, chunk ->
-      val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
       val utteranceId = "$sessionId:$index"
-      engine.speak(chunk.speakableText, queueMode, params, utteranceId)
+      val outFile = File(pcmCacheDir, "chunk_${sessionId}_${index}.wav")
+      chunkFiles[utteranceId] = outFile
+      engine.synthesizeToFile(chunk.speakableText, params, outFile, utteranceId)
+    }
+  }
+
+  private fun clearStaleCacheFiles() {
+    chunkFiles.values.forEach { file -> runCatching { file.delete() } }
+    chunkFiles.clear()
+    chunkAudioFormats.clear()
+    runCatching {
+      pcmCacheDir.listFiles()?.forEach { file -> file.delete() }
     }
   }
 
@@ -431,93 +786,65 @@ class AndroidTextToSpeechAdapter(
     voiceName: String?,
     voiceGender: VoiceGenderPreference,
   ) {
-    if (
-      activeLanguageTag == languageTag &&
-        activeVoiceName == voiceName &&
-        activeVoiceGender == voiceGender
-    ) {
-      return
-    }
-    activeLanguageTag = languageTag
-    activeVoiceName = voiceName
-    activeVoiceGender = voiceGender
-
-    val targetLocale = Locale.forLanguageTag(languageTag)
-    val voices =
+    val rawVoices =
       runCatching { engine.voices }
         .getOrNull()
         .orEmpty()
         .filter { !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) }
 
-    val exactLocaleVoices =
-      voices.filter {
-        it.locale.language.equals(targetLocale.language, ignoreCase = true) &&
-          (targetLocale.country.isEmpty() ||
-            it.locale.country.equals(targetLocale.country, ignoreCase = true))
-      }
-    val languagePool =
-      exactLocaleVoices.ifEmpty {
-        voices.filter { it.locale.language.equals(targetLocale.language, ignoreCase = true) }
-      }
-
-    var selectedVoice: Voice? = null
-    var matchedNativeGender = false
-
-    when (voiceGender) {
-      VoiceGenderPreference.CUSTOM -> {
-        selectedVoice =
-          if (!voiceName.isNullOrBlank()) voices.firstOrNull { it.name == voiceName } else null
-        matchedNativeGender = selectedVoice != null
-      }
-      VoiceGenderPreference.MALE -> {
-        val maleCandidate =
-          languagePool
-            .filter { classifyVoiceGender(it.name) == VoiceGender.MALE }
-            .sortedWith(
-              compareBy<Voice> { it.isNetworkConnectionRequired }.thenByDescending { it.quality }
-            )
-            .firstOrNull()
-        if (maleCandidate != null) {
-          selectedVoice = maleCandidate
-          matchedNativeGender = true
-        } else {
-          selectedVoice =
-            languagePool
-              .sortedWith(
-                compareBy<Voice> { it.isNetworkConnectionRequired }.thenByDescending { it.quality }
-              )
-              .firstOrNull()
-          matchedNativeGender = false
-        }
-      }
-      VoiceGenderPreference.FEMALE -> {
-        val femaleCandidate =
-          languagePool
-            .filter { classifyVoiceGender(it.name) == VoiceGender.FEMALE }
-            .sortedWith(
-              compareBy<Voice> { it.isNetworkConnectionRequired }.thenByDescending { it.quality }
-            )
-            .firstOrNull()
-        if (femaleCandidate != null) {
-          selectedVoice = femaleCandidate
-          matchedNativeGender = true
-        } else {
-          selectedVoice =
-            languagePool
-              .sortedWith(
-                compareBy<Voice> { it.isNetworkConnectionRequired }.thenByDescending { it.quality }
-              )
-              .firstOrNull()
-          matchedNativeGender = false
-        }
-      }
+    if (
+      activeLanguageTag == languageTag &&
+        activeVoiceName == voiceName &&
+        activeVoiceGender == voiceGender &&
+        rawVoices.isNotEmpty()
+    ) {
+      return
     }
 
-    matchedSelectedGenderNative = matchedNativeGender
+    val voiceInfos =
+      rawVoices.map { voice ->
+        val locale = voice.locale ?: Locale.getDefault()
+        val displayLang =
+          locale.getDisplayName(Locale("es")).replaceFirstChar { it.uppercaseChar() }
+        VoiceInfo(
+          name = voice.name,
+          localeTag = locale.toLanguageTag(),
+          displayLanguage = displayLang,
+          isNetworkConnectionRequired = voice.isNetworkConnectionRequired,
+          qualityScore = voice.quality,
+          gender = VoiceSelector.classifyGender(voice.name, voice.features.orEmpty()),
+        )
+      }
+
+    val selection =
+      VoiceSelector.selectBestVoice(
+        voices = voiceInfos,
+        languageTag = languageTag,
+        voiceName = voiceName,
+        voiceGender = voiceGender,
+      )
+    val selectedVoice =
+      selection.voice?.let { chosen -> rawVoices.firstOrNull { it.name == chosen.name } }
+
+    matchedSelectedGenderNative = selection.matchedRequestedGenderNatively
     if (selectedVoice != null) {
+      val voiceChanged =
+        activeLanguageTag != languageTag ||
+          activeVoiceName != voiceName ||
+          activeVoiceGender != voiceGender
+      if (voiceChanged) {
+        cachedVoiceCpsAt1x = null
+      }
+      activeLanguageTag = languageTag
+      activeVoiceName = voiceName
+      activeVoiceGender = voiceGender
       engine.voice = selectedVoice
     } else {
-      engine.language = targetLocale
+      // Do not cache when voices were unavailable so we re-select once TTS finishes loading voices
+      activeLanguageTag = null
+      activeVoiceName = null
+      activeVoiceGender = null
+      engine.language = Locale.forLanguageTag(languageTag)
     }
   }
 
@@ -536,7 +863,7 @@ class AndroidTextToSpeechAdapter(
           displayLanguage = displayLang,
           isNetworkConnectionRequired = voice.isNetworkConnectionRequired,
           qualityScore = voice.quality,
-          gender = classifyVoiceGender(voice.name),
+          gender = VoiceSelector.classifyGender(voice.name, voice.features.orEmpty()),
         )
       }
       .sortedWith(
@@ -550,119 +877,104 @@ class AndroidTextToSpeechAdapter(
       .toList()
   }
 
-  private fun classifyVoiceGender(voiceName: String): VoiceGender {
-    val lower = voiceName.lowercase(Locale.US)
-    val maleTokens =
-      listOf(
-        "male",
-        "masc",
-        "hombre",
-        "-man",
-        "_man",
-        "diego",
-        "jorge",
-        "carlos",
-        "pablo",
-        "enrique",
-        "alonso",
-        "mateo",
-        "antonio",
-        "raul",
-        "miguel",
-        "david",
-        "daniel",
-        "-eef-",
-        "-eed-",
-        "-esd-",
-        "-esf-",
-        "-iom-",
-        "-tpd-",
-        "-iol-",
-        "-pte-",
-        "-ptd-",
-      )
-    val femaleTokens =
-      listOf(
-        "female",
-        "fem",
-        "mujer",
-        "woman",
-        "monica",
-        "paulina",
-        "lucia",
-        "elena",
-        "sofia",
-        "laura",
-        "carmen",
-        "maria",
-        "samantha",
-        "karen",
-        "-eea-",
-        "-eeb-",
-        "-eec-",
-        "-esc-",
-        "-ese-",
-        "-sfg-",
-        "-tpc-",
-        "-tpf-",
-        "-iob-",
-      )
-    return when {
-      femaleTokens.any { lower.contains(it) } -> VoiceGender.FEMALE
-      maleTokens.any { lower.contains(it) } -> VoiceGender.MALE
-      else -> VoiceGender.NEUTRAL
-    }
-  }
-
   private fun createProgressListener(): UtteranceProgressListener =
     object : UtteranceProgressListener() {
       override fun onStart(utteranceId: String?) {
+        // Synthesis started; audio playback begins automatically when PCM arrives.
+      }
+
+      override fun onBeginSynthesis(
+        utteranceId: String?,
+        sampleRateInHz: Int,
+        audioFormat: Int,
+        channelCount: Int,
+      ) {
         val (sessionId, chunkIndex) = parseUtteranceId(utteranceId) ?: return
+        if (utteranceId != null) {
+          chunkAudioFormats[utteranceId] = audioFormat
+        }
         synchronized(stateLock) {
           if (sessionId != sessionCounter.get()) return
-          val chunk = activeChunks.getOrNull(chunkIndex) ?: return
-          _playbackState.update {
-            it.copy(
-              status = PlaybackStatus.PLAYING,
-              currentCharIndex = chunk.startOffset,
-              errorMessage = null,
-            )
-          }
+          val buffer = activeChunkBuffers.getOrNull(chunkIndex) ?: return
+          buffer.configureFormat(sampleRateInHz, channelCount, fromCallback = true)
+          pcmPlayer.notifyDataAvailable()
         }
       }
 
-      override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+      override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
+        if (utteranceId == null || audio == null || audio.isEmpty()) return
         val (sessionId, chunkIndex) = parseUtteranceId(utteranceId) ?: return
-        synchronized(stateLock) {
-          if (sessionId != sessionCounter.get()) return
-          val chunk = activeChunks.getOrNull(chunkIndex) ?: return
-          val globalStart = (chunk.startOffset + start).coerceIn(0, activeText.length)
-          val globalEnd = (chunk.startOffset + end).coerceIn(globalStart, activeText.length)
-          _playbackState.update {
-            it.copy(
-              status = PlaybackStatus.PLAYING,
-              currentCharIndex = globalStart,
-              activeWordRange = globalStart until globalEnd,
-            )
+        val buffer =
+          synchronized(stateLock) {
+            if (sessionId != sessionCounter.get()) return
+            activeChunkBuffers.getOrNull(chunkIndex) ?: return
           }
+        val audioFormat = chunkAudioFormats[utteranceId] ?: AudioFormat.ENCODING_PCM_16BIT
+        val shorts = WavParser.decodeToPcm16(audio, 0, audio.size, audioFormat)
+        if (shorts.isNotEmpty()) {
+          buffer.appendSamples(shorts, markCallback = true)
+          pcmPlayer.notifyDataAvailable()
         }
       }
 
       override fun onDone(utteranceId: String?) {
+        if (utteranceId == null) return
         val (sessionId, chunkIndex) = parseUtteranceId(utteranceId) ?: return
+        val outFile = chunkFiles.remove(utteranceId)
+        chunkAudioFormats.remove(utteranceId)
+
+        val buffer =
+          synchronized(stateLock) {
+            if (sessionId != sessionCounter.get()) {
+              outFile?.let { runCatching { it.delete() } }
+              return
+            }
+            activeChunkBuffers.getOrNull(chunkIndex)
+          } ?: run {
+            outFile?.let { runCatching { it.delete() } }
+            return
+          }
+
+        if (buffer.streamedViaCallback && buffer.totalFrames() > 0) {
+          buffer.markComplete()
+          outFile?.let { runCatching { it.delete() } }
+        } else if (outFile != null) {
+          val parsed = WavParser.parseFile(outFile)
+          runCatching { outFile.delete() }
+          if (parsed != null) {
+            buffer.replaceAllSamples(parsed.sampleRateHz, parsed.channelCount, parsed.samples)
+          } else {
+            buffer.markComplete()
+          }
+        } else {
+          buffer.markComplete()
+        }
+
+        // Recompute real measured speaking pace at 1.0x and exact total duration from real PCM frames
         synchronized(stateLock) {
-          if (sessionId != sessionCounter.get()) return
-          if (chunkIndex >= activeChunks.lastIndex) {
-            pausedCharIndex = 0
+          if (sessionId == sessionCounter.get()) {
+            val entries = buildTimelineEntriesLocked()
+            val measuredCps = AudioTimelineCalculator.computeMeasuredCharsPerSecond(entries)
+            if (measuredCps != null) {
+              cachedVoiceCpsAt1x = measuredCps
+            }
+            val effectiveCps = currentCpsAt1xLocked()
+            val (totalSec, isExact) =
+              AudioTimelineCalculator.computeTotalDurationSec(
+                chunks = entries,
+                baseStartCharOffset = sessionBaseStartOffset,
+                charsPerSecondAt1x = effectiveCps,
+              )
             _playbackState.update {
               it.copy(
-                status = PlaybackStatus.IDLE,
-                currentCharIndex = 0,
-                activeWordRange = null,
+                measuredCharsPerSecondAt1x = measuredCps ?: it.measuredCharsPerSecondAt1x,
+                totalAudioSecAt1x = totalSec,
+                isTotalDurationExact = isExact,
               )
             }
           }
         }
+        pcmPlayer.notifyDataAvailable()
       }
 
       @Deprecated("Deprecated in Java")
@@ -675,15 +987,28 @@ class AndroidTextToSpeechAdapter(
       }
 
       private fun handleUtteranceError(utteranceId: String?) {
-        val (sessionId, _) = parseUtteranceId(utteranceId) ?: return
+        if (utteranceId == null) return
+        val outFile = chunkFiles.remove(utteranceId)
+        chunkAudioFormats.remove(utteranceId)
+        outFile?.let { runCatching { it.delete() } }
+
+        val (sessionId, chunkIndex) = parseUtteranceId(utteranceId) ?: return
         synchronized(stateLock) {
           if (sessionId != sessionCounter.get()) return
-          _playbackState.update {
-            it.copy(
-              status = PlaybackStatus.ERROR,
-              activeWordRange = null,
-              errorMessage = "Error al sintetizar el audio.",
-            )
+          val buffer = activeChunkBuffers.getOrNull(chunkIndex)
+          if (buffer != null) {
+            buffer.markComplete()
+            pcmPlayer.notifyDataAvailable()
+          }
+          if (chunkIndex == 0 && (buffer?.totalFrames() ?: 0) == 0) {
+            pcmPlayer.stop()
+            _playbackState.update {
+              it.copy(
+                status = PlaybackStatus.ERROR,
+                activeWordRange = null,
+                errorMessage = "Error al sintetizar el audio.",
+              )
+            }
           }
         }
       }
@@ -697,4 +1022,5 @@ class AndroidTextToSpeechAdapter(
     val chunkIndex = parts[1].toIntOrNull() ?: return null
     return sessionId to chunkIndex
   }
+
 }

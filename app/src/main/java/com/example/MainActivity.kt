@@ -278,6 +278,7 @@ private fun TtsAppScaffold(
                 onCleanMarkdownChanged = settingsViewModel::onCleanMarkdownChanged,
                 onPitchChanged = settingsViewModel::onPitchChanged,
                 onLanguageAndVoiceSelected = settingsViewModel::onLanguageAndVoiceSelected,
+                onPreviewCurrentVoice = settingsViewModel::onPreviewCurrentVoice,
                 contentPadding = if (useNavRail) PaddingValues(0.dp) else innerPadding,
               )
             }
