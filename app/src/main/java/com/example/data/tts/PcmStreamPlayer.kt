@@ -109,6 +109,12 @@ interface PcmPlaybackCallbacks {
   fun onError(message: String)
 }
 
+/** Asks the player to make sure the audio sounds male. */
+data class MaleVoiceRequest(
+  val userPitch: Float,
+  val factorIfUnmeasured: Float,
+)
+
 /**
  * Plays queued [ChunkPcmBuffer]s through an [AudioTrack] driven by [SonicTimeStretcher].
  * Supports exact linear speed changes (0.5x–5.0x) live without restarting synthesis.
@@ -128,6 +134,8 @@ class PcmStreamPlayer(
   )
 
   @Volatile private var targetSpeed: Float = 2.5f
+
+  @Volatile private var maleVoice: MaleVoiceRequest? = null
   @Volatile private var currentChunks: List<ChunkPcmBuffer> = emptyList()
   @Volatile private var startChunkIndex: Int = 0
   @Volatile private var startFrameOffset: Int = 0
@@ -143,6 +151,7 @@ class PcmStreamPlayer(
     sessionId: Long,
     chunks: List<ChunkPcmBuffer>,
     initialSpeed: Float,
+    maleVoiceRequest: MaleVoiceRequest? = null,
     initialChunkIndex: Int = 0,
     initialFrameOffset: Int = 0,
   ) {
@@ -150,6 +159,7 @@ class PcmStreamPlayer(
     synchronized(sessionLock) {
       activeSessionId.set(sessionId)
       targetSpeed = initialSpeed.coerceIn(0.5f, 5.0f)
+      maleVoice = maleVoiceRequest
       currentChunks = chunks
       startChunkIndex = initialChunkIndex.coerceIn(0, (chunks.size - 1).coerceAtLeast(0))
       startFrameOffset = initialFrameOffset.coerceAtLeast(0)
@@ -247,6 +257,8 @@ class PcmStreamPlayer(
     var headBaseline = 0L
     var track: AudioTrack? = null
     var sonic: SonicTimeStretcher? = null
+    val maleRequest = maleVoice
+    var voiceFactor: Float? = if (maleRequest == null) 1.0f else null
     var inputBuf = ShortArray(INPUT_CHUNK_FRAMES * 2)
     var outputBuf = ShortArray(OUTPUT_CHUNK_FRAMES * 2)
     var notifiedPlaying = false
@@ -332,6 +344,30 @@ class PcmStreamPlayer(
         // Create/recreate AudioTrack + Sonic whenever audio format changes
         val sr = chunk.sampleRateHz
         val ch = chunk.channelCount
+
+        // Male voice: listen to about a second of audio before playing to decide how much to lower it.
+        if (voiceFactor == null && maleRequest != null) {
+          val wanted = (sr * 1.5f).toInt()
+          if (!chunk.isSynthesisComplete && availableFrames - frameOffset < wanted) {
+            synchronized(wakeupLock) {
+              if (activeSessionId.get() == sessionId && !chunk.isSynthesisComplete) {
+                wakeupLock.wait(15)
+              }
+            }
+            continue
+          }
+          val sample = ShortArray(wanted * ch)
+          val read = chunk.readFrames(frameOffset, sample, wanted)
+          val measuredHz =
+            MaleVoiceShaper.estimatePitchHz(sample.copyOf(read.coerceAtLeast(0) * ch), sr, ch)
+          voiceFactor =
+            if (measuredHz != null) {
+              // Ignore the user's own tone slider so that it keeps working.
+              MaleVoiceShaper.factorFor(measuredHz / maleRequest.userPitch)
+            } else {
+              maleRequest.factorIfUnmeasured
+            }
+        }
         if (track == null || sonic == null || sr != activeSampleRate || ch != activeChannels) {
           track?.let { oldTrack ->
             runCatching {
@@ -372,7 +408,7 @@ class PcmStreamPlayer(
           headBaseline = runCatching { newTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
           audioTrack = newTrack
           track = newTrack
-          sonic = SonicTimeStretcher(sr, ch, initialSpeed = targetSpeed, initialPitch = 1.0f)
+          sonic = SonicTimeStretcher(sr, ch, initialSpeed = targetSpeed, initialPitch = voiceFactor ?: 1.0f)
           if (inputBuf.size < INPUT_CHUNK_FRAMES * ch) {
             inputBuf = ShortArray(INPUT_CHUNK_FRAMES * ch)
           }

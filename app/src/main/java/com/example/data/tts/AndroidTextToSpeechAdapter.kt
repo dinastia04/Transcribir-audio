@@ -722,7 +722,7 @@ class AndroidTextToSpeechAdapter(
         when (request.voiceGender) {
           VoiceGenderPreference.MALE ->
             if (matchedSelectedGenderNative) request.pitch
-            else (request.pitch * 0.72f).coerceIn(0.5f, 1.5f)
+            else (request.pitch * 0.85f).coerceIn(0.5f, 1.5f)
           VoiceGenderPreference.FEMALE ->
             if (matchedSelectedGenderNative) request.pitch
             else (request.pitch * 1.18f).coerceIn(0.6f, 1.6f)
@@ -760,6 +760,15 @@ class AndroidTextToSpeechAdapter(
       sessionId = sessionId,
       chunks = buffers,
       initialSpeed = request.rate,
+      maleVoiceRequest =
+        if (request.voiceGender == VoiceGenderPreference.MALE) {
+          MaleVoiceRequest(
+            userPitch = request.pitch,
+            factorIfUnmeasured = if (matchedSelectedGenderNative) 1.0f else 0.78f,
+          )
+        } else {
+          null
+        },
     )
 
     val params = Bundle()
