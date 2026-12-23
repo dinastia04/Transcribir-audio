@@ -1,0 +1,6 @@
+{
+  "name": "Text to Speech",
+  "description": "Aplicación de texto a voz de ultra baja latencia con reproducción instantánea, control de velocidad de 0.5x a 5.0x, historial local y modo oscuro/claro.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
